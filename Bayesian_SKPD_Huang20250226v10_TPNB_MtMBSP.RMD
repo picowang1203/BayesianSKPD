@@ -1,0 +1,242 @@
+---
+title: "Bayesian Sparse Kronecker Product Decomposition MtMBSPr"
+author: "Bill Huang and Pico Wang"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(MASS)
+library(Matrix)
+library(tensor)
+library(ggplot2)
+library(rTensor)
+```
+
+
+## Data analysis (OASIS data )
+
+## Loading MRI Images
+Load the 457 MRI images and prepare the data for analysis. Skip the 8th image if it is missing. Separate the MRI images into sagittal, axial, and coronal slices, and crop them to 64x64 matrices.
+
+
+```{r}
+# Integration with your OASIS data workflow
+source('E:/Bayesian low rank regression/BayesMtMBSP_3Dv10_TPBN_SKPD.R')
+library(neurobase)
+library(RNifti)
+library(oro.nifti)
+library(GIGrvg)
+library(MCMCpack)
+
+load("oasisData_array64.RData") 
+load("oasisData_z_covariate.RData") 
+tensor_data<-oasisData_array; 
+#M=1 F=0
+Z00<-z_covariate[,3:4] #covariates
+Z0<-cbind(Z00[,2]/100, Z00[,1])
+onlyIMG="FALSE"
+
+if(onlyIMG==TRUE){
+Z0<-matrix(1,dim(Z00)[1],1) #only for image data. 
+}
+
+Y0<-z_covariate[,1:2] #response 
+# Check the dimensions of the tensor
+X0<-tensor_data[,,33:96,] 
+
+n_total <- dim(X0)[4]; n_tr <- 229; n_ts <- n_total - n_tr
+set.seed(12345)
+train_idx <- 1:n_tr; test_idx <- (n_tr + 1):n_total
+trX <- X0[,,,train_idx]; tsX <- X0[,,,test_idx]
+trZ <- Z0[train_idx,]; tsZ <- Z0[test_idx,]
+trY <- Y0[train_idx,]; tsY <- Y0[test_idx,]
+
+# Run the model
+d <- 64; p <- ncol(trZ)
+init <- init_skpd_tucker_pair(d, R = 3, scale = 0.1)
+A1_list <- init$A; B1_list <- init$B
+A2_list <- init_skpd_tucker_pair(d, R = 3, scale = 0.1)$A
+B2_list <- init_skpd_tucker_pair(d, R = 3, scale = 0.1)$B
+gamma_1 <- numeric(p); gamma_2 <- numeric(p)
+```
+
+```{r}
+
+source('E:/Bayesian low rank regression/BayesMtMBSP_3Dv10_TPBN_SKPD.R')
+output <- BayesSKPD_3D_MtMBSP(
+  X = trX, Y = trY, Z = trZ, A1_list = A1_list, B1_list = B1_list, gamma_1 = gamma_1,
+  A2_list = A2_list, B2_list = B2_list, gamma_2 = gamma_2, n_iter = 300, verbose = TRUE
+)
+```
+
+```{r}
+# Assuming output is already loaded from your previous run
+# str(output) confirms the structure
+
+# Posterior analysis using final states
+burn_in <- 100
+n_iter <- 300  # Matches your output's 200 iterations
+
+# Compute posterior means of gamma using available traces
+gamma_1_mean <- colMeans(output$trace_gamma_1[(burn_in + 1):n_iter,])
+gamma_2_mean <- colMeans(output$trace_gamma_2[(burn_in + 1):n_iter,])
+
+plot(output$trace_gamma_1[,1])
+plot(output$trace_gamma_1[,2])
+plot(output$trace_gamma_2[,2])
+plot(output$trace_gamma_2[,1])
+
+# Use final A1_list, B1_list, A2_list, B2_list directly
+C1_pred <- reconstruct_sum_of_tuckers(output$A1_list, output$B1_list)
+C2_pred <- reconstruct_sum_of_tuckers(output$A2_list, output$B2_list)
+
+# Since we don't have traces, we can't compute C1_samples or C2_samples
+# Print regression coefficients directly
+cat("C1_pred (first few elements):\n")
+print(C1_pred[1:3, 1:3, 1:3])
+cat("C2_pred (first few elements):\n")
+print(C2_pred[1:3, 1:3, 1:3])
+
+# If you have X, Y, Z from the original run, compute estimation errors
+# Example (replace with your actual data):
+d <- 64; n <- n_ts  # Adjust n to match your original data
+
+
+y_cont_pred <- numeric(n)
+eta_pred <- numeric(n)
+for (i in 1:n) {
+  y_cont_pred[i] <- sum(tsX[,,,i] * C1_pred) + sum(tsZ[i,] * gamma_1_mean)
+  eta_pred[i] <- sum(tsX[,,,i] * C2_pred) + sum(tsZ[i,] * gamma_2_mean)
+}
+y_bin_prob <- plogis(eta_pred)
+
+# Estimation errors
+mse_cont <- mean((tsY[,1] - y_cont_pred)^2)
+cat("MSE for continuous response (using final state):", mse_cont, "\n")
+
+library(pROC)
+roc_obj <- roc(tsY[,2], y_bin_prob, direction = "<")
+auc_value <- auc(roc_obj)
+cat("AUC for binary response (using final state):", auc_value, "\n")
+```
+
+
+
+### Obtain and visualize the estimated regression coefficients
+
+```{r}
+C1 <- C1_pred
+C2 <- C2_pred
+
+# Get dimensions
+p1 <- dim(C1)[1]
+p2 <- dim(C1)[2]
+p3 <- dim(C1)[3]
+
+# Extract slices
+slice_C1_p1p2 <- C1[,, p3]  # Fixing p3
+slice_C1_p1p3 <- C1[, p2, ]  # Fixing p2
+slice_C1_p2p3 <- C1[p1, , ]  # Fixing p1
+
+slice_C2_p1p2 <- C2[,, p3]
+slice_C2_p1p3 <- C2[, p2, ]
+slice_C2_p2p3 <- C2[p1, , ]
+
+# Plot heatmaps
+library(ggplot2)
+
+plot_heatmap <- function(matrix_data, title) {
+  df <- as.data.frame(as.table(matrix_data))
+  colnames(df) <- c("X", "Y", "Value")
+  
+  ggplot(df, aes(x = X, y = Y, fill = Value)) +
+    geom_tile() +
+    scale_fill_gradientn(colors = terrain.colors(100)) +
+    labs(title = title, x = "Dimension 1", y = "Dimension 2") +
+    theme_minimal()
+}
+
+# Generate plots
+plot1 <- plot_heatmap(slice_C1_p1p2, "A1 ⊗ B (p1 × p2 slice)")
+plot2 <- plot_heatmap(slice_C1_p1p3, "A1 ⊗ B (p1 × p3 slice)")
+plot3 <- plot_heatmap(slice_C1_p2p3, "A1 ⊗ B (p2 × p3 slice)")
+
+plot4 <- plot_heatmap(slice_C2_p1p2, "A2 ⊗ B (p1 × p2 slice)")
+plot5 <- plot_heatmap(slice_C2_p1p3, "A2 ⊗ B (p1 × p3 slice)")
+plot6 <- plot_heatmap(slice_C2_p2p3, "A2 ⊗ B (p2 × p3 slice)")
+
+# Display plots
+print(plot1)
+print(plot2)
+print(plot3)
+print(plot4)
+print(plot5)
+print(plot6)
+
+```
+
+
+### Mapping Regression Coefficients to MRI Slices
+
+```{r}
+# Load necessary libraries
+library(ggplot2)
+library(reshape2)
+
+# Load brain MRI slice corresponding to regression coefficients
+brain_slice_p1p2 <- X0[,, p3, 1]  # Corresponding MRI slice
+brain_slice_p1p3 <- X0[, p2, , 1]
+brain_slice_p2p3 <- X0[p1, , , 1]
+
+# Function to create overlaid heatmap on MRI slices
+plot_brain_overlay <- function(mri_data, coef_matrix, title) {
+  # Normalize coefficients for visualization
+  coef_matrix <- coef_matrix / max(abs(coef_matrix))
+  
+  # Convert MRI and coefficient matrices into data frames for plotting
+  df_mri <- as.data.frame(as.table(mri_data))
+  df_coef <- as.data.frame(as.table(coef_matrix))
+  
+  colnames(df_mri) <- colnames(df_coef) <- c("X", "Y", "Value")
+  
+  # Plot MRI background
+  ggplot(df_mri, aes(x = X, y = Y)) +
+    geom_tile(aes(fill = Value), alpha = 0.5) +
+    scale_fill_gradient(low = "black", high = "white", name = "MRI Intensity") +
+    # Overlay regression coefficients
+    geom_tile(data = df_coef, aes(x = X, y = Y, fill = Value), alpha = 0.7) +
+    scale_fill_gradient2(low = "blue", mid = "white", high = "red", midpoint = 0, name = "Regression Coeff") +
+    labs(title = title, x = "Dimension 1", y = "Dimension 2") +
+    theme_minimal()
+}
+
+# Generate overlay plots
+plot1 <- plot_brain_overlay(brain_slice_p1p2, slice_C1_p1p2, "A1 ⊗ B on MRI (p1 × p2 slice)")
+plot2 <- plot_brain_overlay(brain_slice_p1p3, slice_C1_p1p3, "A1 ⊗ B on MRI (p1 × p3 slice)")
+plot3 <- plot_brain_overlay(brain_slice_p2p3, slice_C1_p2p3, "A1 ⊗ B on MRI (p2 × p3 slice)")
+
+plot4 <- plot_brain_overlay(brain_slice_p1p2, slice_C2_p1p2, "A2 ⊗ B on MRI (p1 × p2 slice)")
+plot5 <- plot_brain_overlay(brain_slice_p1p3, slice_C2_p1p3, "A2 ⊗ B on MRI (p1 × p3 slice)")
+plot6 <- plot_brain_overlay(brain_slice_p2p3, slice_C2_p2p3, "A2 ⊗ B on MRI (p2 × p3 slice)")
+
+# Display plots
+print(plot1)
+print(plot2)
+print(plot3)
+print(plot4)
+print(plot5)
+print(plot6)
+```
+
+
+# Conclusion
+
+By implementing the Bayesian SKPD model using Coordinate Ascent Variational Inference and correctly handling tensor operations, we successfully approximate the posterior distributions of the model parameters and recover the underlying structure of tensor data.
+
+# References
+
+- Blei, D. M., Kucukelbir, A., & McAuliffe, J. D. (2017). Variational Inference: A Review for Statisticians. _Journal of the American Statistical Association_, _112_(518), 859-877.
+- Bishop, C. M. (2006). _Pattern Recognition and Machine Learning_. Springer.
+- Wu, S., & Feng, L. (2023). Sparse Kronecker product decomposition: A general framework of signal region detection in image regression. _Journal of the Royal Statistical Society Series B: Statistical Methodology_, _85_(3), 783–809.
